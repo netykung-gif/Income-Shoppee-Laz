@@ -341,13 +341,79 @@ def get_lazada_data(file):
     return df, warnings
 
 
+def _is_line_item_table_header(header_row):
+    """เช็คว่าตารางนี้ใช่ตาราง 'รายการค่าใช้จ่าย' หรือไม่ โดยดูจากหัวตาราง
+    ต้องมีทั้งคอลัมน์รายการ (รายการ/Description) และคอลัมน์จำนวนเงิน (จำนวนเงิน/Amount)"""
+    joined = " ".join((c or "") for c in header_row)
+    has_desc = ("รายการ" in joined) or ("Description" in joined)
+    has_amount = ("จำนวนเงิน" in joined) or ("Amount" in joined)
+    return has_desc and has_amount
+
+
+def _extract_line_items(data_rows):
+    """แยกแถว 'รายการจริง' ออกจากแถวว่าง/แถวสรุปท้ายตาราง (เช่น 'มูลค่าก่อนภาษีมูลค่าเพิ่ม',
+    'Total', '7% (VAT)') โดยอาศัยกฎที่ใช้ได้ทั้งใบ Shopee (5 คอลัมน์) และ Lazada (3 คอลัมน์)
+    โดยไม่ต้องเขียนแยกกัน: แถวรายการจริงจะขึ้นต้นด้วยเลขลำดับ (ลำดับ/No.) เสมอ ส่วนแถวว่าง
+    และแถวสรุปจะไม่ขึ้นต้นด้วยตัวเลข จากนั้นดึง "รายการ" จากเซลล์ข้อความตัวแรกที่ไม่ว่าง
+    ถัดจากลำดับ และ "จำนวนเงิน" จากเซลล์ตัวเลขที่อยู่ขวาสุดของแถว (คอลัมน์สุดท้ายเสมอ
+    ไม่ว่าตารางจะมีกี่คอลัมน์)"""
+    items = []
+    for row in data_rows:
+        if not row:
+            continue
+        cells = [c.strip() if isinstance(c, str) else c for c in row]
+        first = cells[0]
+        if not first or not str(first).strip().isdigit():
+            continue  # ไม่ใช่แถวรายการ (แถวว่าง หรือแถวสรุปที่คอลัมน์แรกเป็นข้อความ/None)
+        desc = None
+        for c in cells[1:-1]:
+            if c and str(c).strip():
+                desc = str(c).strip()
+                break
+        if desc is None:
+            continue
+        amount = None
+        for c in reversed(cells[1:]):
+            if c and str(c).strip():
+                amount = parse_num(str(c).strip())
+                break
+        if amount is None:
+            continue
+        items.append({"ลำดับรายการ": str(first).strip(), "รายการ": desc, "จำนวนเงิน": amount})
+    return items
+
+
+def get_expense_line_items(page):
+    """หาตาราง 'รายการค่าใช้จ่าย' ในหน้า PDF แล้วดึงรายการย่อยทุกแถวออกมา
+    คืนค่า list ว่างถ้าไม่พบตารางแบบนี้ในหน้านั้น (เช่น เอกสารที่ไม่มีตารางรายการ)"""
+    try:
+        tables = page.find_tables()
+    except Exception:
+        return []
+    for t in tables:
+        try:
+            rows = t.extract()
+        except Exception:
+            continue
+        if not rows:
+            continue
+        if _is_line_item_table_header(rows[0]):
+            return _extract_line_items(rows[1:])
+    return []
+
+
 def get_lazada_expenses_data(files):
     """
     ดึงข้อมูลจากใบเสร็จ/ใบกำกับภาษี/Credit Note ค่าใช้จ่ายของ Lazada (ไฟล์ PDF หลายหน้า
     แต่ละหน้า = 1 เอกสาร) ดัดแปลงจากสคริปต์ 'Lazada Expenses PDF File read.py' เดิม
     ให้ทำงานกับไฟล์ที่อัปโหลดผ่านเว็บได้ (จากเดิมที่อ่านจากพาธไฟล์ในเครื่อง)
 
-    คืนค่า DataFrame คอลัมน์: Page, Company, Document Type, Document No., Date, Total Amount
+    ดึงรายการย่อยในตาราง 'Code/Descriptions' ของแต่ละใบด้วย (ไม่ใช่แค่ยอดรวม) เพราะแต่ละใบ
+    มีรายการไม่เท่ากัน (เช่น Payment Fee, Premium Package, Commission ฯลฯ) จึงคืนค่าเป็น
+    ตารางแบบยาว (1 แถว = 1 รายการย่อยของ 1 ใบ) แทนที่จะยัดทุกรายการเป็นคอลัมน์คงที่
+
+    คืนค่า DataFrame คอลัมน์: ไฟล์, Page, Company, Document Type, Document No., Date,
+    ลำดับรายการ, รายการ, จำนวนเงิน, ยอดรวมใบ (รวม VAT)
     """
     data_list = []
     for file in files:
@@ -414,15 +480,29 @@ def get_lazada_expenses_data(files):
 
                     total_amount = parse_num(total_amount) if total_amount != "Unknown" else None
 
-                    data_list.append({
-                        "ไฟล์": getattr(file, "name", ""),
-                        "Page": idx + 1,
-                        "Company": company_name,
-                        "Document Type": doc_type,
-                        "Document No.": doc_no,
-                        "Date": doc_date,
-                        "Total Amount": total_amount,
-                    })
+                    items = get_expense_line_items(page)
+                    if not items:
+                        # ไม่พบตารางรายการ (เช่น รูปแบบเอกสารที่ไม่มีตาราง) -> ใช้ยอดรวมทั้งใบแทน
+                        # เพื่อไม่ให้เอกสารนี้หายไปจากรายงานเงียบๆ
+                        items = [{
+                            "ลำดับรายการ": "",
+                            "รายการ": "ไม่สามารถแยกรายการได้ (ใช้ยอดรวมทั้งใบแทน)",
+                            "จำนวนเงิน": total_amount,
+                        }]
+
+                    for item in items:
+                        data_list.append({
+                            "ไฟล์": getattr(file, "name", ""),
+                            "Page": idx + 1,
+                            "Company": company_name,
+                            "Document Type": doc_type,
+                            "Document No.": doc_no,
+                            "Date": doc_date,
+                            "ลำดับรายการ": item["ลำดับรายการ"],
+                            "รายการ": item["รายการ"],
+                            "จำนวนเงิน": item["จำนวนเงิน"],
+                            "ยอดรวมใบ (รวม VAT)": total_amount,
+                        })
 
                     page.flush_cache()  # ป้องกันหน่วยความจำสะสมเมื่อไฟล์มีหลายหน้า
         except Exception as e:
@@ -433,7 +513,10 @@ def get_lazada_expenses_data(files):
                 "Document Type": f"อ่านไฟล์นี้ไม่สำเร็จ: {e}",
                 "Document No.": "Unknown",
                 "Date": "Unknown",
-                "Total Amount": None,
+                "ลำดับรายการ": "",
+                "รายการ": "",
+                "จำนวนเงิน": None,
+                "ยอดรวมใบ (รวม VAT)": None,
             })
 
     return pd.DataFrame(data_list)
@@ -445,7 +528,12 @@ def get_shopee_expenses_data(files):
     แต่ละหน้า = 1 เอกสาร) ดัดแปลงจากสคริปต์ 'Shoppee Expenses PDF File read.py' เดิม
     ให้ทำงานกับไฟล์ที่อัปโหลดผ่านเว็บได้ (จากเดิมที่อ่านจากพาธไฟล์ในเครื่อง)
 
-    คืนค่า DataFrame คอลัมน์: Page, Company, Document Type, Document No., Date, Total Amount
+    ดึงรายการย่อยในตาราง 'รายการ/Description' ของแต่ละใบด้วย (ไม่ใช่แค่ยอดรวม) เพราะแต่ละใบ
+    มีรายการไม่เท่ากัน (เช่น Commission fee, Transaction fee ฯลฯ) จึงคืนค่าเป็นตารางแบบยาว
+    (1 แถว = 1 รายการย่อยของ 1 ใบ) แทนที่จะยัดทุกรายการเป็นคอลัมน์คงที่
+
+    คืนค่า DataFrame คอลัมน์: ไฟล์, Page, Company, Document Type, Document No., Date,
+    ลำดับรายการ, รายการ, จำนวนเงิน, ยอดรวมใบ (รวม VAT)
     """
     data_list = []
     for file in files:
@@ -515,15 +603,29 @@ def get_shopee_expenses_data(files):
 
                     total_amount = parse_num(total_amount) if total_amount != "Unknown" else None
 
-                    data_list.append({
-                        "ไฟล์": getattr(file, "name", ""),
-                        "Page": idx + 1,
-                        "Company": company_name,
-                        "Document Type": doc_type,
-                        "Document No.": doc_no,
-                        "Date": doc_date,
-                        "Total Amount": total_amount,
-                    })
+                    items = get_expense_line_items(page)
+                    if not items:
+                        # ไม่พบตารางรายการ (เช่น รูปแบบเอกสารที่ไม่มีตาราง) -> ใช้ยอดรวมทั้งใบแทน
+                        # เพื่อไม่ให้เอกสารนี้หายไปจากรายงานเงียบๆ
+                        items = [{
+                            "ลำดับรายการ": "",
+                            "รายการ": "ไม่สามารถแยกรายการได้ (ใช้ยอดรวมทั้งใบแทน)",
+                            "จำนวนเงิน": total_amount,
+                        }]
+
+                    for item in items:
+                        data_list.append({
+                            "ไฟล์": getattr(file, "name", ""),
+                            "Page": idx + 1,
+                            "Company": company_name,
+                            "Document Type": doc_type,
+                            "Document No.": doc_no,
+                            "Date": doc_date,
+                            "ลำดับรายการ": item["ลำดับรายการ"],
+                            "รายการ": item["รายการ"],
+                            "จำนวนเงิน": item["จำนวนเงิน"],
+                            "ยอดรวมใบ (รวม VAT)": total_amount,
+                        })
 
                     page.flush_cache()  # ป้องกันหน่วยความจำสะสมเมื่อไฟล์มีหลายหน้า
         except Exception as e:
@@ -534,7 +636,10 @@ def get_shopee_expenses_data(files):
                 "Document Type": f"อ่านไฟล์นี้ไม่สำเร็จ: {e}",
                 "Document No.": "Unknown",
                 "Date": "Unknown",
-                "Total Amount": None,
+                "ลำดับรายการ": "",
+                "รายการ": "",
+                "จำนวนเงิน": None,
+                "ยอดรวมใบ (รวม VAT)": None,
             })
 
     return pd.DataFrame(data_list)
